@@ -40,19 +40,10 @@ async function listApproved() {
   return rows.map(toPublicReview);
 }
 
-async function findById(id) {
-  const [row] = await request(`id=eq.${encodeURIComponent(id)}`);
-  return row ?? null;
-}
-
-async function createPending({ author, rating, text, service }) {
-  const [row] = await request('', { method: 'POST', body: { author, rating, text, service } });
+// Published at once; to hide a review, set its status to "rejected" in Supabase
+async function createApproved({ author, rating, text, service }) {
+  const [row] = await request('', { method: 'POST', body: { author, rating, text, service, status: 'approved' } });
   return row;
 }
 
-async function setStatus(id, status) {
-  const [row] = await request(`id=eq.${encodeURIComponent(id)}`, { method: 'PATCH', body: { status } });
-  return row ?? null;
-}
-
-module.exports = { listApproved, findById, createPending, setStatus };
+module.exports = { listApproved, createApproved };
