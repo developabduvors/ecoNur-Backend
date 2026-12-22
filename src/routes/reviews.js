@@ -1,85 +1,83 @@
 const express = require('express');
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
+const repository = require('../data/reviewsRepository');
+const { isValidToken, notifyAdmin } = require('../services/reviewModeration');
 
 const router = express.Router();
-const FILE = path.join(__dirname, '..', 'data', 'reviews.json');
+const UUID_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const STATUS_LABELS = { pending: 'Kutilmoqda', approved: 'Saytda ko‘rinadi', rejected: 'Rad etilgan' };
 
-// ── Faylga o'qish/yozish (kichik hajm uchun sync yetarli) ──
-function readAll() {
-  try {
-    return JSON.parse(fs.readFileSync(FILE, 'utf8'));
-  } catch {
-    return [];
+// Express 4 does not catch rejected promises by itself
+const handle = (fn) => (req, res, next) => fn(req, res, next).catch(next);
+
+const escapeHtml = (value) =>
+  String(value).replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
+
+function requireToken(req, res, next) {
+  const { id } = req.params;
+  if (!UUID_PATTERN.test(id) || !isValidToken(id, req.query.token)) {
+    return res.status(403).send('Havola yaroqsiz');
   }
-}
-function writeAll(list) {
-  fs.writeFileSync(FILE, JSON.stringify(list, null, 2), 'utf8');
+  next();
 }
 
-// ── GET /api/reviews — faqat tasdiqlangan sharhlar, yangidan eskiga ──
-router.get('/', (req, res) => {
-  const list = readAll()
-    .filter((r) => r.approved)
-    .sort((a, b) => (a.date < b.date ? 1 : -1));
-  res.json({ success: true, data: list });
-});
+function renderModerationPage(review) {
+  return `<!doctype html><html lang="uz"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
+<title>Sharhni tekshirish</title>
+<body style="font-family:sans-serif;max-width:480px;margin:32px auto;padding:0 16px">
+<h1 style="font-size:20px">Holati: ${STATUS_LABELS[review.status]}</h1>
+<p><b>${escapeHtml(review.author)}</b> · ${review.rating}/5 · ${escapeHtml(review.service)}</p>
+<blockquote>${escapeHtml(review.text)}</blockquote>
+<form method="post">
+<button name="status" value="approved" style="padding:12px 20px">✅ Saytga chiqarish</button>
+<button name="status" value="rejected" style="padding:12px 20px">❌ Rad etish</button>
+</form></body></html>`;
+}
 
-// ── POST /api/reviews — yangi sharh (tasdiqlanmagan holatda) ──
-router.post('/', async (req, res) => {
+router.get('/', handle(async (req, res) => {
+  res.json({ success: true, data: await repository.listApproved() });
+}));
+
+router.post('/', handle(async (req, res) => {
   const { author, rating, text, service } = req.body || {};
-  const r = Number(rating);
+  const score = Number(rating);
 
   if (!author || !String(author).trim()) {
     return res.status(400).json({ success: false, message: 'Ism kerak' });
   }
-  if (!Number.isInteger(r) || r < 1 || r > 5) {
+  if (!Number.isInteger(score) || score < 1 || score > 5) {
     return res.status(400).json({ success: false, message: 'Baho 1–5 oralig\'ida bo\'lishi kerak' });
   }
   if (!text || String(text).trim().length < 5) {
     return res.status(400).json({ success: false, message: 'Izoh juda qisqa' });
   }
 
-  const review = {
-    id: crypto.randomUUID(),
+  const review = await repository.createPending({
     author: String(author).trim().slice(0, 60),
-    date: new Date().toISOString().slice(0, 10),
-    rating: r,
+    rating: score,
     text: String(text).trim().slice(0, 500),
     service: String(service || '').trim().slice(0, 60) || 'Umumiy',
-    approved: true, // admin tasdig'i kerak emas — sharh darrov chiqadi
-  };
+  });
 
-  const list = readAll();
-  list.push(review);
-  writeAll(list);
-
-  // Telegramga xabar (ma'lumot uchun — kerak bo'lsa egasi qo'lda o'chiradi)
-  const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-  const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
-
-  try {
-    if (BOT_TOKEN && CHAT_ID) {
-      const msg = [
-        '⭐ *Yangi sharh — Eco Nur*',
-        '',
-        `👤 ${review.author}`,
-        `🧹 ${review.service}`,
-        `⭐ Baho: ${review.rating}/5`,
-        `💬 ${review.text}`,
-      ].join('\n');
-      await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chat_id: CHAT_ID, text: msg, parse_mode: 'Markdown' }),
-      });
-    }
-  } catch (err) {
-    console.error('Telegram xato:', err.message);
-  }
+  // The review is already saved, so a Telegram outage must not fail the request
+  await notifyAdmin(review).catch((err) => console.error('Review notification failed:', err.message));
 
   res.json({ success: true, message: 'Sharhingiz uchun rahmat!' });
-});
+}));
+
+// GET only shows the review: link previews must not be able to approve it
+router.get('/:id/moderate', requireToken, handle(async (req, res) => {
+  const review = await repository.findById(req.params.id);
+  if (!review) return res.status(404).send('Sharh topilmadi');
+  res.send(renderModerationPage(review));
+}));
+
+router.post('/:id/moderate', requireToken, express.urlencoded({ extended: false }), handle(async (req, res) => {
+  const { status } = req.body;
+  if (status !== 'approved' && status !== 'rejected') return res.status(400).send('Noto‘g‘ri holat');
+  const review = await repository.setStatus(req.params.id, status);
+  if (!review) return res.status(404).send('Sharh topilmadi');
+  res.send(renderModerationPage(review));
+}));
 
 module.exports = router;
